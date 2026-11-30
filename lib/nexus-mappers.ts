@@ -1,49 +1,42 @@
 // lib/nexus-mappers.ts
 //
-// Converts between our internal DB shapes (support_tickets, ticket_messages,
-// Supabase auth users) and the wire shapes defined in the Application Nexus
-// integration spec (§4 — Ticket, Message, User objects).
+// Maps AILearnHub's internal rows onto the exact field names the
+// Application Nexus spec requires (§4). Internal fields can be richer,
+// but these must never be renamed or dropped.
 
-export type NexusTicketStatus = 'open' | 'pending' | 'resolved' | 'closed'
-
-const STATUS_TO_NEXUS: Record<string, NexusTicketStatus> = {
+const STATUS_TO_NEXUS: Record<string, string> = {
   open: 'open',
-  replied: 'pending', // our internal "replied" (staff replied, awaiting user) maps to spec's "pending"
-  resolved: 'resolved',
+  replied: 'pending',
   closed: 'closed',
 }
-
-const STATUS_FROM_NEXUS: Record<NexusTicketStatus, string> = {
+const STATUS_FROM_NEXUS: Record<string, string> = {
   open: 'open',
   pending: 'replied',
-  resolved: 'resolved',
+  resolved: 'closed',
   closed: 'closed',
 }
 
-export function ticketStatusToNexus(internalStatus: string): NexusTicketStatus {
-  return STATUS_TO_NEXUS[internalStatus] ?? 'open'
+export function ticketStatusToNexus(status: string): string {
+  return STATUS_TO_NEXUS[status] ?? status
 }
 
-export function ticketStatusFromNexus(nexusStatus: string): string {
-  return STATUS_FROM_NEXUS[nexusStatus as NexusTicketStatus] ?? nexusStatus
+export function ticketStatusFromNexus(status: string): string | null {
+  return STATUS_FROM_NEXUS[status] ?? null
 }
 
 export function toNexusTicket(row: any) {
   return {
     id: row.id,
-    ticket_number: row.ticket_number,
     subject: row.subject,
     status: ticketStatusToNexus(row.status),
     priority: row.priority ?? 'normal',
-    channel: row.channel ?? 'email',
+    channel: row.channel ?? 'form',
+    user_id: row.user_id ?? null,
+    user_email: row.email,
     assignee: row.assignee ?? null,
-    requester: {
-      name: row.name,
-      email: row.email,
-      user_id: row.user_id ?? null,
-    },
     created_at: row.created_at,
     updated_at: row.updated_at,
+    last_message_preview: (row.last_message_preview ?? '').slice(0, 200),
   }
 }
 
@@ -51,38 +44,36 @@ export function toNexusMessage(row: any) {
   return {
     id: row.id,
     ticket_id: row.ticket_id,
-    type: row.type ?? (row.direction === 'inbound' ? 'reply' : 'reply'),
-    direction: row.direction,
-    sender_name: row.sender_name,
-    sender_email: row.sender_email,
-    body: row.body,
+    type: row.type ?? (row.direction === 'inbound' ? 'user' : 'reply'),
+    author: row.sender_name ?? row.sender_email ?? 'unknown',
+    body_text: row.body,
+    body_html: null,
     attachments: row.attachments ?? [],
     created_at: row.created_at,
   }
 }
 
-export function toNexusUser(authUser: any, extra?: { purchases?: any[]; courses?: any[] }) {
+export function toNexusUser(authUser: any, purchases: any[], courseMap: Record<string, string>) {
+  const plan = purchases.length > 0
+    ? purchases.map((p) => courseMap[p.course_id]).filter(Boolean).join(', ') || 'purchased'
+    : 'free'
+
   return {
     id: authUser.id,
+    name: authUser.user_metadata?.full_name ?? authUser.email?.split('@')[0] ?? 'Unknown',
     email: authUser.email,
-    name: authUser.user_metadata?.full_name ?? authUser.user_metadata?.name ?? null,
+    plan,
+    account_status: authUser.banned_until ? 'suspended' : 'active',
     created_at: authUser.created_at,
-    last_sign_in_at: authUser.last_sign_in_at ?? null,
-    purchases: extra?.purchases ?? [],
-    courses: extra?.courses ?? [],
+    last_active_at: authUser.last_sign_in_at ?? null,
+    admin_url: `${process.env.NEXT_PUBLIC_SITE_URL}/admin/users?q=${encodeURIComponent(authUser.email ?? '')}`,
   }
 }
 
-export function nexusPaginate<T>(items: T[], page: number, perPage: number) {
-  const start = (page - 1) * perPage
-  const paged = items.slice(start, start + perPage)
-  return {
-    data: paged,
-    pagination: {
-      page,
-      per_page: perPage,
-      total: items.length,
-      total_pages: Math.max(1, Math.ceil(items.length / perPage)),
-    },
-  }
+export function nexusPaginate<T>(items: T[], limit: number, cursor: string | null) {
+  const start = cursor ? Number(Buffer.from(cursor, 'base64url').toString()) : 0
+  const page = items.slice(start, start + limit)
+  const nextIndex = start + limit
+  const next_cursor = nextIndex < items.length ? Buffer.from(String(nextIndex)).toString('base64url') : undefined
+  return { items: page, next_cursor }
 }
