@@ -13,6 +13,8 @@ async function getCallerEmail(): Promise<string | null> {
 
 type ActionState = { error?: string; success?: string; plaintextKey?: string }
 
+const OPTIONAL_SCOPES = ['billing:read', 'activity:read'] as const
+
 export async function generateNexusKey(
   _prevState: ActionState,
   formData: FormData
@@ -30,6 +32,13 @@ export async function generateNexusKey(
     return { error: 'Choose an environment.' }
   }
 
+  // 'support' is the baseline scope every key carries (spec v4 §2). The two
+  // new read-only scopes are opt-in checkboxes in the form.
+  const scopes: string[] = ['support']
+  for (const scope of OPTIONAL_SCOPES) {
+    if (formData.get(`scope_${scope}`) === 'on') scopes.push(scope)
+  }
+
   // Guard rail from the integration spec (§7): production keys should only be
   // handed out once a staging key has already been tested. We don't block it
   // outright (you may only have one Supabase project), just warn.
@@ -40,7 +49,7 @@ export async function generateNexusKey(
     key_prefix: keyPrefix,
     key_hash: keyHash,
     environment,
-    scopes: ['support'],
+    scopes,
     created_by: callerEmail,
   })
 

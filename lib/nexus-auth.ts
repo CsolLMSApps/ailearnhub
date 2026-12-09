@@ -8,8 +8,12 @@
 //  - We never store the plaintext key — only sha256(key) in nexus_api_keys.key_hash.
 //  - Every call is logged to nexus_audit_log with the agent id, so actions can
 //    be traced to a person (spec §7).
-//  - Scope is checked against the 'support' scope; the key cannot be used for
-//    anything else because no other route reads nexus_api_keys.
+//  - Scopes (spec v4 §2): 'support' (tickets/messages/users), 'billing:read',
+//    'activity:read'. A route declares which scope it needs via the second
+//    argument to withNexusAuth — omitted, it defaults to 'support', so every
+//    endpoint built before this change keeps working exactly as before.
+//    Pass scope: null for an endpoint any valid key may call regardless of
+//    its scopes (health, manifest — pure metadata, no user data).
 
 import { createHash, randomBytes, timingSafeEqual } from 'crypto'
 import { NextRequest, NextResponse } from 'next/server'
@@ -18,6 +22,7 @@ import { adminFetch, adminFetchAll } from '@/lib/supabase/admin'
 const KEY_BYTES = 32 // 256 bits of entropy
 
 export type NexusEnvironment = 'staging' | 'production'
+export type NexusScope = 'support' | 'billing:read' | 'activity:read'
 
 /** Generates a new plaintext key + its hash. Call once per key; show the
  *  plaintext to the operator exactly once, then discard it — only the hash
@@ -49,15 +54,20 @@ export interface NexusAuthResult {
   apiKeyId?: string
   environment?: NexusEnvironment
   agentId?: string
+  scopes?: string[]
 }
 
 /**
  * Validates the Authorization header + X-Nexus-Agent header against
- * nexus_api_keys. Does NOT write the audit row itself — call
+ * nexus_api_keys, and (unless requiredScope is null) checks the key carries
+ * the given scope. Does NOT write the audit row itself — call
  * logNexusRequest() after the response is known, from the route handler,
  * so the real status code is recorded.
  */
-export async function verifyNexusAuth(request: NextRequest): Promise<NexusAuthResult> {
+export async function verifyNexusAuth(
+  request: NextRequest,
+  requiredScope: NexusScope | null = 'support'
+): Promise<NexusAuthResult> {
   const authHeader = request.headers.get('authorization') || ''
   const match = authHeader.match(/^Bearer\s+(.+)$/i)
   if (!match) {
@@ -88,11 +98,16 @@ export async function verifyNexusAuth(request: NextRequest): Promise<NexusAuthRe
   }
 
   const scopes: string[] = row.scopes ?? []
-  if (!scopes.includes('support')) {
-    return { ok: false, status: 403, error: { code: 'forbidden', message: 'Key is not scoped for support access' } }
+
+  if (requiredScope !== null && !scopes.includes(requiredScope)) {
+    return {
+      ok: false,
+      status: 403,
+      error: { code: 'forbidden', message: `Key is not scoped for '${requiredScope}' access` },
+    }
   }
 
-  return { ok: true, status: 200, apiKeyId: row.id, environment: row.environment, agentId }
+  return { ok: true, status: 200, apiKeyId: row.id, environment: row.environment, agentId, scopes }
 }
 
 /** Fire-and-forget audit log write + best-effort last_used_at bump. */
@@ -138,14 +153,24 @@ export function nexusError(status: number, code: string, message: string) {
 
 /**
  * Wraps a Support API route handler with auth + audit logging in one call.
- * Usage:
+ *
+ * Usage (unchanged from before — defaults to requiring the 'support' scope):
  *   export const GET = withNexusAuth(async (req, auth) => { ... })
+ *
+ * Usage for a billing/activity-only endpoint:
+ *   export const GET = withNexusAuth(async (req, auth) => { ... }, { scope: 'billing:read' })
+ *
+ * Usage for a scope-free endpoint (health, manifest):
+ *   export const GET = withNexusAuth(async (req, auth) => { ... }, { scope: null })
  */
 export function withNexusAuth<Ctx = unknown>(
-  handler: (request: NextRequest, auth: NexusAuthResult, context: Ctx) => Promise<NextResponse>
+  handler: (request: NextRequest, auth: NexusAuthResult, context: Ctx) => Promise<NextResponse>,
+  options: { scope?: NexusScope | null } = {}
 ) {
+  const requiredScope = options.scope === undefined ? 'support' : options.scope
+
   return async (request: NextRequest, context: Ctx) => {
-    const auth = await verifyNexusAuth(request)
+    const auth = await verifyNexusAuth(request, requiredScope)
     let response: NextResponse
 
     if (!auth.ok) {

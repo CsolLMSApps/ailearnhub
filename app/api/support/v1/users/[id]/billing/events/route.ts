@@ -1,0 +1,56 @@
+// app/api/support/v1/users/[id]/billing/events/route.ts
+// GET — invoice/payment events for one user (spec v4 §3/§4, new, scope: billing:read)
+// Filters: since, until, type. Capped at the last 12 months per spec v4 §7
+// "History period" (build the filters so the window can change without a
+// code change, but never return more than 12 months of history).
+import { NextResponse } from 'next/server'
+import { withNexusAuth, nexusError } from '@/lib/nexus-auth'
+import { adminFetchUserById, adminFetchAll } from '@/lib/supabase/admin'
+import { toNexusBillingEvent, nexusPaginate } from '@/lib/nexus-mappers'
+
+type RouteContext = { params: Promise<{ id: string }> }
+
+const TWELVE_MONTHS_MS = 365 * 24 * 60 * 60 * 1000
+
+export const GET = withNexusAuth<RouteContext>(
+  async (request, _auth, context) => {
+    const { id } = await context.params
+    const params = request.nextUrl.searchParams
+    const type = params.get('type')
+    const limit = Math.min(Number(params.get('limit')) || 50, 100)
+    const cursor = params.get('cursor')
+
+    const { data: user, error: userErr } = await adminFetchUserById(id)
+    if (userErr) return nexusError(500, 'server_error', userErr.message)
+    if (!user) return nexusError(404, 'not_found', 'User not found')
+
+    const twelveMonthsAgo = new Date(Date.now() - TWELVE_MONTHS_MS)
+    const requestedSince = params.get('since') ? new Date(params.get('since')!) : null
+    const effectiveSince =
+      requestedSince && requestedSince > twelveMonthsAgo ? requestedSince : twelveMonthsAgo
+    const until = params.get('until') ? new Date(params.get('until')!) : null
+
+    const filters = [
+      `user_id=eq.${id}`,
+      'select=*',
+      `created_at=gte.${effectiveSince.toISOString()}`,
+      'order=created_at.desc',
+    ]
+    if (until) filters.push(`created_at=lte.${until.toISOString()}`)
+
+    const [{ data: purchases }, { data: courses }] = await Promise.all([
+      adminFetchAll('purchases', filters.join('&')),
+      adminFetchAll('courses', 'select=id,title'),
+    ])
+
+    const courseMap: Record<string, string> = {}
+    ;(courses ?? []).forEach((c: any) => (courseMap[c.id] = c.title))
+
+    let events = (purchases ?? []).map((p: any) => toNexusBillingEvent(p, courseMap))
+    if (type) events = events.filter((e) => e.type === type)
+
+    const { items, next_cursor } = nexusPaginate(events, limit, cursor)
+    return NextResponse.json({ items, ...(next_cursor ? { next_cursor } : {}) })
+  },
+  { scope: 'billing:read' }
+)

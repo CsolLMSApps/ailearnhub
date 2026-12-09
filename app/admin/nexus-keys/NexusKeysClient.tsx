@@ -22,6 +22,18 @@ interface Props {
 
 const initialState = { error: undefined, success: undefined, plaintextKey: undefined }
 
+const SCOPE_LABELS: Record<string, string> = {
+  support: 'Support',
+  'billing:read': 'Billing (read-only)',
+  'activity:read': 'Activity (read-only)',
+}
+
+const SCOPE_BADGE_CLASSES: Record<string, string> = {
+  support: 'bg-gray-100 text-gray-700',
+  'billing:read': 'bg-purple-100 text-purple-700',
+  'activity:read': 'bg-teal-100 text-teal-700',
+}
+
 export default function NexusKeysClient({ keys, fetchError }: Props) {
   const [genState, genAction, genPending] = useActionState(generateNexusKey, initialState)
   const [revokeState, revokeAction, revokePending] = useActionState(revokeNexusKey, initialState)
@@ -58,8 +70,9 @@ export default function NexusKeysClient({ keys, fetchError }: Props) {
         <h1 className="text-2xl font-bold text-gray-900">Application Nexus — API Keys</h1>
         <p className="text-sm text-gray-500 mt-1">
           Keys used by Shiro Technologies' Application Nexus to call ailearnhub.io's
-          Support API (tickets, messages, user lookups). Scoped to support only — these
-          cannot be used to access anything else in the admin panel.
+          Support API (tickets, messages, user lookups, and optionally read-only
+          billing/activity data). Every key always carries the base <code>support</code>{' '}
+          scope — these cannot be used to access anything else in the admin panel.
         </p>
       </div>
 
@@ -95,33 +108,51 @@ export default function NexusKeysClient({ keys, fetchError }: Props) {
           Nexus team test with it before generating a production key.
         </p>
 
-        <form ref={formRef} action={genAction} className="flex flex-wrap gap-3 items-start">
-          <div className="flex-1 min-w-[220px]">
-            <input
-              type="text"
-              name="label"
-              placeholder='Label, e.g. "Nexus staging key"'
+        <form ref={formRef} action={genAction} className="space-y-4">
+          <div className="flex flex-wrap gap-3 items-start">
+            <div className="flex-1 min-w-[220px]">
+              <input
+                type="text"
+                name="label"
+                placeholder='Label, e.g. "Nexus staging key"'
+                required
+                className="w-full px-4 py-2.5 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-[#FF6F00] focus:border-transparent placeholder-gray-400"
+              />
+            </div>
+            <select
+              name="environment"
               required
-              className="w-full px-4 py-2.5 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-[#FF6F00] focus:border-transparent placeholder-gray-400"
-            />
+              defaultValue=""
+              className="px-4 py-2.5 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-[#FF6F00] focus:border-transparent"
+            >
+              <option value="" disabled>Environment…</option>
+              <option value="staging">Staging</option>
+              <option value="production">Production</option>
+            </select>
+            <button
+              type="submit"
+              disabled={genPending}
+              className="px-5 py-2.5 bg-[#FF6F00] text-white text-sm font-semibold rounded-lg hover:bg-[#e65c00] disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+            >
+              {genPending ? 'Generating…' : '+ Generate Key'}
+            </button>
           </div>
-          <select
-            name="environment"
-            required
-            defaultValue=""
-            className="px-4 py-2.5 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-[#FF6F00] focus:border-transparent"
-          >
-            <option value="" disabled>Environment…</option>
-            <option value="staging">Staging</option>
-            <option value="production">Production</option>
-          </select>
-          <button
-            type="submit"
-            disabled={genPending}
-            className="px-5 py-2.5 bg-[#FF6F00] text-white text-sm font-semibold rounded-lg hover:bg-[#e65c00] disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
-          >
-            {genPending ? 'Generating…' : '+ Generate Key'}
-          </button>
+
+          <div>
+            <p className="text-xs font-medium text-gray-500 mb-2">
+              Additional scopes (every key always includes <code>support</code>):
+            </p>
+            <div className="flex flex-wrap gap-4">
+              <label className="flex items-center gap-2 text-sm text-gray-700">
+                <input type="checkbox" name="scope_billing:read" className="rounded border-gray-300" />
+                Billing (read-only)
+              </label>
+              <label className="flex items-center gap-2 text-sm text-gray-700">
+                <input type="checkbox" name="scope_activity:read" className="rounded border-gray-300" />
+                Activity (read-only)
+              </label>
+            </div>
+          </div>
         </form>
 
         {!hasStagingKey && (
@@ -171,6 +202,7 @@ export default function NexusKeysClient({ keys, fetchError }: Props) {
               <th className="px-3 py-3 text-left">Label</th>
               <th className="px-3 py-3 text-left">Key prefix</th>
               <th className="px-3 py-3 text-left">Environment</th>
+              <th className="px-3 py-3 text-left">Scopes</th>
               <th className="px-3 py-3 text-left">Created</th>
               <th className="px-3 py-3 text-left">Last used</th>
               <th className="px-3 py-3 text-left">Status</th>
@@ -192,6 +224,20 @@ export default function NexusKeysClient({ keys, fetchError }: Props) {
                   >
                     {key.environment === 'production' ? '🔴 Production' : '🧪 Staging'}
                   </span>
+                </td>
+                <td className="px-3 py-3">
+                  <div className="flex flex-wrap gap-1">
+                    {(key.scopes ?? []).map((scope) => (
+                      <span
+                        key={scope}
+                        className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium ${
+                          SCOPE_BADGE_CLASSES[scope] ?? 'bg-gray-100 text-gray-700'
+                        }`}
+                      >
+                        {SCOPE_LABELS[scope] ?? scope}
+                      </span>
+                    ))}
+                  </div>
                 </td>
                 <td className="px-3 py-3 text-gray-500">{formatDate(key.created_at)}</td>
                 <td className="px-3 py-3 text-gray-500">{formatDate(key.last_used_at)}</td>
@@ -230,7 +276,7 @@ export default function NexusKeysClient({ keys, fetchError }: Props) {
 
             {keys.length === 0 && !fetchError && (
               <tr>
-                <td colSpan={7} className="px-3 py-8 text-center text-gray-400 text-sm">
+                <td colSpan={8} className="px-3 py-8 text-center text-gray-400 text-sm">
                   No keys generated yet. Use the form above to create a staging key.
                 </td>
               </tr>
@@ -246,7 +292,7 @@ export default function NexusKeysClient({ keys, fetchError }: Props) {
           <li>The plaintext key is shown <strong>once</strong>, right after you generate it — only a hash is stored, so it can't be retrieved later.</li>
           <li>Revoking a key takes effect immediately on the next API call made with it.</li>
           <li>Every call made with a key is logged (endpoint, timestamp, and the support person's id from the <code>X-Nexus-Agent</code> header) for audit purposes.</li>
-          <li>Keys are scoped to <code>support</code> only — they cannot read or change anything outside the ticket/user Support API endpoints.</li>
+          <li>Every key always carries the base <code>support</code> scope. The optional <code>billing:read</code> and <code>activity:read</code> scopes are read-only and can be added when generating the key — they never allow creating, changing or deleting anything.</li>
         </ul>
       </div>
     </div>
