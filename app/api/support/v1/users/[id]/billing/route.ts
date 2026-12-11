@@ -1,5 +1,11 @@
 // app/api/support/v1/users/[id]/billing/route.ts
 // GET — billing summary for one user (spec v4 §3/§4, new, scope: billing:read)
+//
+// Fetches the user's FULL purchase history (any status) — not just
+// completed ones — because the v4.1 addendum's `items` list needs to show
+// refunded/pending purchases too, not only active ones. toNexusBillingSummary
+// filters internally wherever only completed purchases should count
+// (plan, plan_status, last_payment_at, total_paid, payment_method_type).
 import { NextResponse } from 'next/server'
 import { withNexusAuth, nexusError } from '@/lib/nexus-auth'
 import { adminFetchUserById, adminFetchAll } from '@/lib/supabase/admin'
@@ -16,7 +22,7 @@ export const GET = withNexusAuth<RouteContext>(
     if (!user) return nexusError(404, 'not_found', 'User not found')
 
     const [{ data: purchases }, { data: courses }] = await Promise.all([
-      adminFetchAll('purchases', `user_id=eq.${id}&status=eq.completed&select=*&order=created_at.desc`),
+      adminFetchAll('purchases', `user_id=eq.${id}&select=*&order=created_at.desc`),
       adminFetchAll('courses', 'select=id,title'),
     ])
 

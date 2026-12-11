@@ -2,7 +2,11 @@
 //
 // Maps AILearnHub's internal rows onto the exact field names the
 // Application Nexus spec requires (§4, and the v4 additions in §4/§9:
-// billing summary, billing event, activity event, email_verified).
+// billing summary, billing event, activity event, email_verified; plus
+// the v4.1 addendum's optional billing fields: items, last_payment_at,
+// total_paid on the summary, and item_name/item_type/payment_method_type/
+// document_number/receipt_status/receipt_sent_at/invoice_sent_at/sent_to
+// on each event).
 // Internal fields can be richer, but these must never be renamed or dropped.
 
 // support_tickets.status today is 'open' | 'replied' | 'closed'.
@@ -59,10 +63,12 @@ export function toNexusMessage(row: any) {
 }
 
 /** Shared by toNexusUser and toNexusBillingSummary so both agree on what
- *  "plan" means for a one-time-purchase business (no subscriptions). */
-function describePlan(purchases: any[], courseMap: Record<string, string>): string {
-  if (purchases.length === 0) return 'free'
-  return purchases.map((p) => courseMap[p.course_id]).filter(Boolean).join(', ') || 'purchased'
+ *  "plan" means for a one-time-purchase business (no subscriptions).
+ *  Takes only completed purchases — a refunded or failed one never counts
+ *  toward what the user currently has access to. */
+function describePlan(completedPurchases: any[], courseMap: Record<string, string>): string {
+  if (completedPurchases.length === 0) return 'free'
+  return completedPurchases.map((p) => courseMap[p.course_id]).filter(Boolean).join(', ') || 'purchased'
 }
 
 export function toNexusUser(authUser: any, purchases: any[], courseMap: Record<string, string>) {
@@ -80,8 +86,15 @@ export function toNexusUser(authUser: any, purchases: any[], courseMap: Record<s
   }
 }
 
+const ITEM_STATUS_FROM_PURCHASE: Record<string, string> = {
+  completed: 'active',
+  refunded: 'refunded',
+  failed: 'pending',
+}
+
 /**
- * Billing summary (spec v4 §4, new).
+ * Billing summary (spec v4 §4, new; spec v4.1 addendum §3 adds items,
+ * last_payment_at, total_paid).
  *
  * AI Learn Hub sells one-time course purchases via Stripe Checkout — there
  * is no subscription table, so several fields are honestly constant rather
@@ -89,26 +102,47 @@ export function toNexusUser(authUser: any, purchases: any[], courseMap: Record<s
  * amount_due is always "0.00" (a completed one-time purchase never leaves
  * a balance), and next_renewal_at/current_period_end are always null.
  * payment_method_type assumes 'card' (the only method Stripe Checkout is
- * configured for here) once at least one purchase exists.
+ * configured for here) once at least one completed purchase exists.
+ *
+ * `purchases` here is the user's FULL purchase history (any status), newest
+ * first — the addendum's `items` list needs refunded/pending ones too, not
+ * just completed ones, so the caller must not pre-filter by status.
  */
 export function toNexusBillingSummary(
   userId: string,
   purchases: any[],
   courseMap: Record<string, string>
 ) {
-  const latest = purchases[0] // caller passes purchases sorted newest-first
+  const completed = purchases.filter((p) => p.status === 'completed')
+  const latest = completed[0] ?? purchases[0] // prefer a completed purchase's currency, else whatever exists
+
+  const totalPaidCents = completed.reduce((sum, p) => sum + (p.amount_paid ?? 0), 0)
 
   return {
     user_id: userId,
-    plan: describePlan(purchases, courseMap),
-    plan_status: purchases.length > 0 ? 'active' : 'none',
+    plan: describePlan(completed, courseMap),
+    plan_status: completed.length > 0 ? 'active' : 'none',
     billing_period: 'one_time',
     next_renewal_at: null,
     current_period_end: null,
     amount_due: '0.00',
     currency: (latest?.currency ?? 'usd').toUpperCase(),
-    payment_method_type: purchases.length > 0 ? 'card' : 'none',
+    payment_method_type: completed.length > 0 ? 'card' : 'none',
     billing_admin_url: `${process.env.NEXT_PUBLIC_SITE_URL}/admin/purchases?q=${encodeURIComponent(userId)}`,
+    // v4.1 addendum §3 — per-course breakdown, since this app sells per
+    // course rather than a single recurring plan.
+    items: purchases.map((p) => ({
+      name: courseMap[p.course_id] ?? 'Course',
+      type: 'course',
+      status: ITEM_STATUS_FROM_PURCHASE[p.status] ?? 'pending',
+      price: ((p.amount_paid ?? 0) / 100).toFixed(2),
+      currency: (p.currency ?? 'usd').toUpperCase(),
+      period: 'one_time',
+      purchased_at: p.created_at,
+      expires_at: null, // course access never expires once purchased
+    })),
+    last_payment_at: completed[0]?.created_at ?? null,
+    total_paid: (totalPaidCents / 100).toFixed(2),
   }
 }
 
@@ -118,7 +152,19 @@ const PURCHASE_STATUS_TO_EVENT: Record<string, { type: string; status: string }>
   failed: { type: 'payment_failed', status: 'failed' },
 }
 
-/** Billing event (spec v4 §4, new) — one per row in `purchases`. */
+/**
+ * Billing event (spec v4 §4, new; v4.1 addendum §4 adds item_name,
+ * item_type, payment_method_type, document_number, receipt_status,
+ * receipt_sent_at, invoice_sent_at, sent_to) — one per row in `purchases`.
+ *
+ * receipt_status is honestly 'not_applicable' here: this app's own backend
+ * never sends a receipt or invoice email for a purchase (confirmed by
+ * reading app/api/stripe/webhook/route.ts — it only emails a one-time
+ * account-setup link for brand-new auto-created accounts). If Stripe's own
+ * built-in checkout receipts are enabled in the Stripe Dashboard, those are
+ * sent directly by Stripe and this app has no visibility into whether they
+ * succeeded, so 'not_applicable' is the accurate answer rather than a guess.
+ */
 export function toNexusBillingEvent(purchase: any, courseMap: Record<string, string>) {
   const mapped = PURCHASE_STATUS_TO_EVENT[purchase.status] ?? { type: 'invoice_created', status: 'open' }
   const courseTitle = courseMap[purchase.course_id] ?? 'Course'
@@ -133,6 +179,15 @@ export function toNexusBillingEvent(purchase: any, courseMap: Record<string, str
     invoice_number: null, // no separate invoice numbering exists today
     description: `${courseTitle} purchase`,
     failure_reason: purchase.status === 'failed' ? 'other' : null,
+    // v4.1 addendum §4
+    item_name: courseTitle,
+    item_type: 'course',
+    payment_method_type: 'card', // the only method Stripe Checkout is configured for here
+    document_number: null, // no receipt numbering distinct from invoice_number
+    receipt_status: 'not_applicable',
+    receipt_sent_at: null,
+    invoice_sent_at: null,
+    sent_to: null,
   }
 }
 
