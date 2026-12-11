@@ -5,6 +5,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { withNexusAuth, nexusError } from '@/lib/nexus-auth'
 import { adminFetch, adminFetchAll } from '@/lib/supabase/admin'
 import { toNexusTicket, toNexusMessage, ticketStatusFromNexus } from '@/lib/nexus-mappers'
+import { dispatchNexusWebhook } from '@/lib/nexus-webhooks'
 import { createClient } from '@supabase/supabase-js'
 
 const supabaseAdmin = createClient(
@@ -40,8 +41,25 @@ async function getTicket(id: string) {
   })
 }
 
-export const PATCH = withNexusAuth<RouteContext>(async (request, _auth, context) => {
+export const PATCH = withNexusAuth<RouteContext>(async (request, auth, context) => {
   const { id } = await context.params
+  const idempotencyKey = request.headers.get('idempotency-key')
+  const path = request.nextUrl.pathname
+
+  // ── Idempotent replay (spec §6) ─────────────────────────────────────────
+  // Same replay pattern as POST /tickets/{id}/messages: if this exact
+  // (api key, Idempotency-Key, path) combination already produced a
+  // response, return that instead of applying the update a second time.
+  if (idempotencyKey && auth.apiKeyId) {
+    const { data: existing } = await adminFetch(
+      'nexus_idempotency_keys',
+      `api_key_id=eq.${auth.apiKeyId}&idempotency_key=eq.${encodeURIComponent(idempotencyKey)}&path=eq.${encodeURIComponent(path)}&select=status_code,response_body&limit=1`
+    )
+    if (existing) {
+      return NextResponse.json(existing.response_body, { status: existing.status_code })
+    }
+  }
+
   const body = await request.json().catch(() => ({}))
 
   const update: Record<string, any> = { updated_at: new Date().toISOString() }
@@ -68,5 +86,23 @@ export const PATCH = withNexusAuth<RouteContext>(async (request, _auth, context)
   const { error } = await supabaseAdmin.from('support_tickets').update(update).eq('id', id)
   if (error) return nexusError(500, 'server_error', error.message)
 
-  return getTicket(id)
+  // ── Notify the Nexus (spec §5: ticket.updated) ────────────────────────
+  dispatchNexusWebhook({ event: 'ticket.updated', objectId: id }).catch(() => {})
+
+  const response = await getTicket(id)
+
+  if (idempotencyKey && auth.apiKeyId && response.status < 400) {
+    const responseBody = await response.clone().json()
+    await adminFetch; // (no-op reference to keep import used if tree-shaken — harmless)
+    const { adminInsert } = await import('@/lib/supabase/admin')
+    await adminInsert('nexus_idempotency_keys', {
+      api_key_id: auth.apiKeyId,
+      idempotency_key: idempotencyKey,
+      path,
+      status_code: response.status,
+      response_body: responseBody,
+    }).catch(() => {}) // best-effort; a duplicate race just means both succeed once each
+  }
+
+  return response
 })

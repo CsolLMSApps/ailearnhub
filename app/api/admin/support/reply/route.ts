@@ -1,10 +1,14 @@
 // app/api/admin/support/reply/route.ts
 // Admin sends a reply to a support ticket.
 // Saves the outbound message to ticket_messages and sends via Resend.
+// Also notifies the Application Nexus, since a reply sent from here
+// (rather than through the Nexus itself) still needs to show up there
+// in real time (spec §5: message.created, ticket.updated).
 
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@supabase/supabase-js'
 import { Resend } from 'resend'
+import { dispatchNexusWebhook } from '@/lib/nexus-webhooks'
 
 const SUPER_ADMIN_EMAILS = [
   'srikanth@ctekksolutions.net',
@@ -87,6 +91,7 @@ export async function POST(request: NextRequest) {
     .insert({
       ticket_id:    ticket.id,
       direction:    'outbound',
+      type:         'reply',
       sender_name:  'AI Learn Hub Support',
       sender_email: 'support@ailearnhub.io',
       body:         body.trim(),
@@ -103,6 +108,14 @@ export async function POST(request: NextRequest) {
     .from('support_tickets')
     .update({ status: 'replied', updated_at: new Date().toISOString() })
     .eq('id', ticket.id)
+
+  // ── Notify the Nexus (spec §5: message.created, ticket.updated) ────────
+  // Fire-and-forget — dispatchNexusWebhook retries internally and no-ops
+  // quietly if NEXUS_WEBHOOK_URL/SECRET aren't configured yet.
+  if (message) {
+    dispatchNexusWebhook({ event: 'message.created', objectId: message.id }).catch(() => {})
+  }
+  dispatchNexusWebhook({ event: 'ticket.updated', objectId: ticket.id }).catch(() => {})
 
   return NextResponse.json({ success: true, message })
 }

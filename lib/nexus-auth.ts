@@ -1,7 +1,7 @@
 // lib/nexus-auth.ts
 //
 // Auth + audit for the Application Nexus Support API (see
-// "Application Nexus: Integration Spec for App Teams", §2 and §7).
+// "Application Nexus: Integration Spec for App Teams", §2, §6 and §7).
 //
 // Key design:
 //  - The Nexus sends  Authorization: Bearer <key>  and  X-Nexus-Agent: <support person id>
@@ -14,12 +14,19 @@
 //    endpoint built before this change keeps working exactly as before.
 //    Pass scope: null for an endpoint any valid key may call regardless of
 //    its scopes (health, manifest — pure metadata, no user data).
+//  - Rate limiting (spec §6): "allow at least 60 requests per minute for the
+//    Nexus key. Return 429 with a Retry-After header if exceeded." Counted
+//    per api_key_id in a 1-minute Postgres window (see
+//    supabase/migrations/nexus_rate_limit.sql) so the count is correct even
+//    across multiple serverless instances — an in-memory counter per
+//    function instance would under-count under real traffic.
 
 import { createHash, randomBytes, timingSafeEqual } from 'crypto'
 import { NextRequest, NextResponse } from 'next/server'
 import { adminFetch, adminFetchAll } from '@/lib/supabase/admin'
 
 const KEY_BYTES = 32 // 256 bits of entropy
+const RATE_LIMIT_PER_MINUTE = 60
 
 export type NexusEnvironment = 'staging' | 'production'
 export type NexusScope = 'support' | 'billing:read' | 'activity:read'
@@ -55,6 +62,7 @@ export interface NexusAuthResult {
   environment?: NexusEnvironment
   agentId?: string
   scopes?: string[]
+  retryAfterSeconds?: number // set only when status === 429
 }
 
 /**
@@ -107,7 +115,53 @@ export async function verifyNexusAuth(
     }
   }
 
+  // ── Rate limit (spec §6): 60 requests/minute per key ──────────────────
+  const rateLimitResult = await checkRateLimit(row.id)
+  if (!rateLimitResult.ok) {
+    return {
+      ok: false,
+      status: 429,
+      error: { code: 'rate_limited', message: 'Too many requests. Please slow down.' },
+      retryAfterSeconds: rateLimitResult.retryAfterSeconds,
+    }
+  }
+
   return { ok: true, status: 200, apiKeyId: row.id, environment: row.environment, agentId, scopes }
+}
+
+/** Atomically bumps this key's counter for the current 1-minute window via
+ *  the nexus_rate_limit_increment() Postgres function, and reports whether
+ *  this request is still within the spec's 60/minute allowance. */
+async function checkRateLimit(apiKeyId: string): Promise<{ ok: boolean; retryAfterSeconds?: number }> {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL ?? ''
+  const key = (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY) ?? ''
+  if (!url || !key) return { ok: true } // misconfigured env — fail open rather than blocking all traffic
+
+  const nowMs = Date.now()
+  const windowStart = new Date(Math.floor(nowMs / 60_000) * 60_000).toISOString()
+  const secondsIntoWindow = Math.floor((nowMs % 60_000) / 1000)
+  const retryAfterSeconds = Math.max(1, 60 - secondsIntoWindow)
+
+  try {
+    const res = await fetch(`${url}/rest/v1/rpc/nexus_rate_limit_increment`, {
+      method: 'POST',
+      headers: {
+        apikey: key,
+        Authorization: `Bearer ${key}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ p_api_key_id: apiKeyId, p_window: windowStart }),
+      cache: 'no-store',
+    })
+    if (!res.ok) return { ok: true } // RPC not deployed yet, etc. — fail open, don't 500 every request
+    const count = await res.json()
+    if (typeof count === 'number' && count > RATE_LIMIT_PER_MINUTE) {
+      return { ok: false, retryAfterSeconds }
+    }
+    return { ok: true }
+  } catch {
+    return { ok: true } // never let the limiter itself take the API down
+  }
 }
 
 /** Fire-and-forget audit log write + best-effort last_used_at bump. */
@@ -175,6 +229,9 @@ export function withNexusAuth<Ctx = unknown>(
 
     if (!auth.ok) {
       response = NextResponse.json({ error: auth.error }, { status: auth.status })
+      if (auth.status === 429 && auth.retryAfterSeconds) {
+        response.headers.set('Retry-After', String(auth.retryAfterSeconds))
+      }
     } else {
       response = await handler(request, auth, context)
     }

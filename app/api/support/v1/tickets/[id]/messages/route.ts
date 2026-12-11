@@ -6,6 +6,7 @@ import { createClient } from '@supabase/supabase-js'
 import { withNexusAuth, nexusError } from '@/lib/nexus-auth'
 import { adminFetch, adminInsert } from '@/lib/supabase/admin'
 import { toNexusMessage } from '@/lib/nexus-mappers'
+import { dispatchNexusWebhook } from '@/lib/nexus-webhooks'
 
 const resend = new Resend(process.env.RESEND_API_KEY)
 const supabaseAdmin = createClient(
@@ -80,7 +81,13 @@ export const POST = withNexusAuth<RouteContext>(async (request, auth, context) =
       .from('support_tickets')
       .update({ status: 'replied', updated_at: new Date().toISOString() })
       .eq('id', ticket.id)
+
+    // A reply also changes the ticket's status, so the Nexus needs both events.
+    dispatchNexusWebhook({ event: 'ticket.updated', objectId: ticket.id }).catch(() => {})
   }
+
+  // ── Notify the Nexus (spec §5: message.created) ─────────────────────────
+  dispatchNexusWebhook({ event: 'message.created', objectId: message.id }).catch(() => {})
 
   const responseBody = { message: toNexusMessage(message) }
 

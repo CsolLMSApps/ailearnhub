@@ -3,11 +3,15 @@
 // 1. Sends notification email to support@ailearnhub.io
 // 2. Sends confirmation email to the user
 // 3. Saves the ticket + first message to Supabase for admin panel
+// 4. Links the ticket to the submitter's account, if they're logged in
+// 5. Fires a ticket.created webhook to the Application Nexus (spec §5)
 
 import { NextRequest, NextResponse } from 'next/server'
 import { Resend } from 'resend'
 import { createClient } from '@supabase/supabase-js'
 import { verifyTurnstile } from '@/lib/turnstile'
+import { createServerSupabaseClient } from '@/lib/supabase/server'
+import { dispatchNexusWebhook } from '@/lib/nexus-webhooks'
 
 const resend = new Resend(process.env.RESEND_API_KEY)
 
@@ -47,10 +51,28 @@ export async function POST(request: NextRequest) {
       )
     }
 
+    // ── Link to an account, if the submitter is logged in ────
+    // A guest visitor has no session here, so userId stays null — that's
+    // expected and fine. A logged-in customer's ticket gets linked so
+    // support tools (including the Nexus) can resolve their full profile.
+    let userId: string | null = null
+    try {
+      const supabase = await createServerSupabaseClient()
+      const { data: { user } } = await supabase.auth.getUser()
+      if (user) userId = user.id
+    } catch {
+      // No session / not logged in — fine, proceed as a guest ticket.
+    }
+
     // ── 1. Save ticket to Supabase ───────────────────────────
     const { data: ticket, error: ticketErr } = await supabaseAdmin
       .from('support_tickets')
-      .insert({ name: name.trim(), email: email.trim().toLowerCase(), subject: subject.trim() })
+      .insert({
+        name: name.trim(),
+        email: email.trim().toLowerCase(),
+        subject: subject.trim(),
+        user_id: userId,
+      })
       .select('id, ticket_number')
       .single()
 
@@ -64,10 +86,16 @@ export async function POST(request: NextRequest) {
       await supabaseAdmin.from('ticket_messages').insert({
         ticket_id:    ticket.id,
         direction:    'inbound',
+        type:         'user',
         sender_name:  name.trim(),
         sender_email: email.trim().toLowerCase(),
         body:         message.trim(),
       })
+
+      // ── Notify the Nexus (spec §5: ticket.created) ──────────
+      // Fire-and-forget — dispatchNexusWebhook already retries internally
+      // and no-ops quietly if NEXUS_WEBHOOK_URL/SECRET aren't configured.
+      dispatchNexusWebhook({ event: 'ticket.created', objectId: ticket.id }).catch(() => {})
     }
 
     const ticketRef = ticket?.ticket_number ?? ''
