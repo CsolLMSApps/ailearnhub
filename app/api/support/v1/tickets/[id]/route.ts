@@ -3,7 +3,7 @@
 // PATCH — change status, priority or assignee
 import { NextRequest, NextResponse } from 'next/server'
 import { withNexusAuth, nexusError } from '@/lib/nexus-auth'
-import { adminFetch, adminFetchAll } from '@/lib/supabase/admin'
+import { adminFetch, adminFetchAll, adminFetchUsers } from '@/lib/supabase/admin'
 import { toNexusTicket, toNexusMessage, ticketStatusFromNexus } from '@/lib/nexus-mappers'
 import { dispatchNexusWebhook } from '@/lib/nexus-webhooks'
 import { createClient } from '@supabase/supabase-js'
@@ -24,6 +24,28 @@ async function getTicket(id: string) {
   const { data: ticket, error } = await adminFetch('support_tickets', `id=eq.${id}&select=*&limit=1`)
   if (error) return nexusError(500, 'server_error', error.message)
   if (!ticket) return nexusError(404, 'not_found', 'Ticket not found')
+
+  // ── Self-healing user_id (fixes tickets created before accounts were
+  // linked at submit time, or submitted while the person wasn't logged in
+  // even though they do have an account) ─────────────────────────────────
+  // If this ticket has no user_id yet, try to resolve one by matching its
+  // email against real Supabase Auth accounts. If found, persist it so
+  // future reads (and the admin panel) don't need to redo this lookup.
+  if (!ticket.user_id && ticket.email) {
+    const { data: users } = await adminFetchUsers()
+    const match = (users ?? []).find(
+      (u: any) => (u.email ?? '').toLowerCase() === ticket.email.toLowerCase()
+    )
+    if (match) {
+      ticket.user_id = match.id
+      // Supabase's query builder returns a PromiseLike (not a full Promise),
+      // which has no .catch() of its own — Promise.resolve(...) wraps it so
+      // this fire-and-forget write can't throw an unhandled rejection.
+      Promise.resolve(
+        supabaseAdmin.from('support_tickets').update({ user_id: match.id }).eq('id', ticket.id)
+      ).catch(() => {}) // best-effort backfill — never block the response on it
+    }
+  }
 
   const { data: messages } = await adminFetchAll(
     'ticket_messages',
@@ -47,9 +69,6 @@ export const PATCH = withNexusAuth<RouteContext>(async (request, auth, context) 
   const path = request.nextUrl.pathname
 
   // ── Idempotent replay (spec §6) ─────────────────────────────────────────
-  // Same replay pattern as POST /tickets/{id}/messages: if this exact
-  // (api key, Idempotency-Key, path) combination already produced a
-  // response, return that instead of applying the update a second time.
   if (idempotencyKey && auth.apiKeyId) {
     const { data: existing } = await adminFetch(
       'nexus_idempotency_keys',
@@ -93,7 +112,6 @@ export const PATCH = withNexusAuth<RouteContext>(async (request, auth, context) 
 
   if (idempotencyKey && auth.apiKeyId && response.status < 400) {
     const responseBody = await response.clone().json()
-    await adminFetch; // (no-op reference to keep import used if tree-shaken — harmless)
     const { adminInsert } = await import('@/lib/supabase/admin')
     await adminInsert('nexus_idempotency_keys', {
       api_key_id: auth.apiKeyId,

@@ -2,8 +2,14 @@
 // GET /tickets — list tickets. Filters: status, assignee, updated_since, q. Paginated.
 import { NextRequest, NextResponse } from 'next/server'
 import { withNexusAuth, nexusError } from '@/lib/nexus-auth'
-import { adminFetchAll } from '@/lib/supabase/admin'
+import { adminFetchAll, adminFetchUsers } from '@/lib/supabase/admin'
 import { toNexusTicket, ticketStatusFromNexus, nexusPaginate } from '@/lib/nexus-mappers'
+import { createClient } from '@supabase/supabase-js'
+
+const supabaseAdmin = createClient(
+  process.env.NEXT_PUBLIC_SUPABASE_URL!,
+  process.env.SUPABASE_SERVICE_ROLE_KEY!
+)
 
 export const GET = withNexusAuth(async (request: NextRequest) => {
   const params = request.nextUrl.searchParams
@@ -38,6 +44,41 @@ export const GET = withNexusAuth(async (request: NextRequest) => {
     )
     for (const m of messages ?? []) {
       if (!previews[m.ticket_id]) previews[m.ticket_id] = m.body
+    }
+  }
+
+  // ── Self-healing user_id (same reasoning as GET /tickets/{id}) ─────────
+  // Tickets created before accounts were linked at submit time — or
+  // submitted while logged out even though the person has an account —
+  // can have a blank user_id despite a real matching account existing.
+  // One batched lookup covers every ticket on this page; any match is
+  // persisted so future reads don't need to redo it.
+  const ticketsNeedingLookup = (tickets ?? []).filter((t: any) => !t.user_id && t.email)
+  if (ticketsNeedingLookup.length > 0) {
+    const { data: users } = await adminFetchUsers()
+    const emailToId = new Map<string, string>()
+    for (const u of users ?? []) {
+      if (u.email) emailToId.set(u.email.toLowerCase(), u.id)
+    }
+
+    const idsToPersist: { ticketId: string; userId: string }[] = []
+    for (const t of ticketsNeedingLookup) {
+      const matchedId = emailToId.get(t.email.toLowerCase())
+      if (matchedId) {
+        t.user_id = matchedId
+        idsToPersist.push({ ticketId: t.id, userId: matchedId })
+      }
+    }
+
+    // Best-effort backfill — never block the response on it, and a few
+    // concurrent requests racing to backfill the same ticket is harmless
+    // (they'd just write the same value). Supabase's query builder returns
+    // a PromiseLike (no .catch() of its own), so Promise.resolve(...) wraps
+    // it into a real Promise first.
+    for (const { ticketId, userId } of idsToPersist) {
+      Promise.resolve(
+        supabaseAdmin.from('support_tickets').update({ user_id: userId }).eq('id', ticketId)
+      ).catch(() => {})
     }
   }
 
