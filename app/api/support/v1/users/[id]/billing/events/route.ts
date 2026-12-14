@@ -1,12 +1,15 @@
 // app/api/support/v1/users/[id]/billing/events/route.ts
-// GET — invoice/payment events for one user (spec v4 §3/§4, new, scope: billing:read)
+// GET — invoice/payment events for one user (spec v4 §3/§4, scope:
+// billing:read; v4.2 addendum §4: works for a guest pseudo-id too — a
+// true guest has never completed a purchase by definition, so this is
+// always a valid, empty list rather than an error).
 // Filters: since, until, type. Capped at the last 12 months per spec v4 §7
 // "History period" (build the filters so the window can change without a
 // code change, but never return more than 12 months of history).
 import { NextResponse } from 'next/server'
 import { withNexusAuth, nexusError } from '@/lib/nexus-auth'
 import { adminFetchUserById, adminFetchAll } from '@/lib/supabase/admin'
-import { toNexusBillingEvent, nexusPaginate } from '@/lib/nexus-mappers'
+import { toNexusBillingEvent, nexusPaginate, isGuestId } from '@/lib/nexus-mappers'
 
 type RouteContext = { params: Promise<{ id: string }> }
 
@@ -15,6 +18,12 @@ const TWELVE_MONTHS_MS = 365 * 24 * 60 * 60 * 1000
 export const GET = withNexusAuth<RouteContext>(
   async (request, _auth, context) => {
     const { id } = await context.params
+
+    // ── Guest pseudo-id (spec v4.2 addendum §4) ──────────────────────────
+    if (isGuestId(id)) {
+      return NextResponse.json({ items: [] })
+    }
+
     const params = request.nextUrl.searchParams
     const type = params.get('type')
     const limit = Math.min(Number(params.get('limit')) || 50, 100)

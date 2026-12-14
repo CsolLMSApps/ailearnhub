@@ -2,11 +2,13 @@
 //
 // Maps AILearnHub's internal rows onto the exact field names the
 // Application Nexus spec requires (§4, and the v4 additions in §4/§9:
-// billing summary, billing event, activity event, email_verified; plus
-// the v4.1 addendum's optional billing fields: items, last_payment_at,
+// billing summary, billing event, activity event, email_verified; the
+// v4.1 addendum's optional billing fields: items, last_payment_at,
 // total_paid on the summary, and item_name/item_type/payment_method_type/
 // document_number/receipt_status/receipt_sent_at/invoice_sent_at/sent_to
-// on each event).
+// on each event; and the v4.2 addendum's guest-identity support: every
+// person — even one with no Supabase Auth account — gets a stable,
+// findable id and an account_type field).
 // Internal fields can be richer, but these must never be renamed or dropped.
 
 // support_tickets.status today is 'open' | 'replied' | 'closed'.
@@ -33,6 +35,39 @@ export function ticketStatusFromNexus(status: string): string | null {
   return STATUS_FROM_NEXUS[status] ?? null
 }
 
+// ── Guest identity (spec v4.2 addendum) ───────────────────────────────────
+//
+// A person who contacts support before ever creating an account (or who
+// pays as a guest via Stripe Checkout with no password set) has no row in
+// Supabase Auth we can give out a UUID for. Rather than adding a new
+// "guest_users" table, we derive a stable, reversible pseudo-id straight
+// from their email: base64url-encoding it means the same email always
+// produces the same id (so it's genuinely stable across calls, as the
+// spec requires), and we can decode it straight back to the email with no
+// lookup table at all. "g-" prefix makes it visually obvious which ids are
+// real Supabase Auth UUIDs and which are guest pseudo-ids.
+const GUEST_ID_PREFIX = 'g-'
+
+export function guestId(email: string): string {
+  return GUEST_ID_PREFIX + Buffer.from(email.trim().toLowerCase()).toString('base64url')
+}
+
+export function isGuestId(id: string): boolean {
+  return typeof id === 'string' && id.startsWith(GUEST_ID_PREFIX)
+}
+
+/** Returns the email a guest id was derived from, or null if `id` isn't a
+ *  guest id (e.g. it's a real Supabase Auth UUID) or fails to decode. */
+export function emailFromGuestId(id: string): string | null {
+  if (!isGuestId(id)) return null
+  try {
+    const email = Buffer.from(id.slice(GUEST_ID_PREFIX.length), 'base64url').toString('utf8')
+    return email.includes('@') ? email : null
+  } catch {
+    return null
+  }
+}
+
 export function toNexusTicket(row: any) {
   return {
     id: row.id,
@@ -40,7 +75,12 @@ export function toNexusTicket(row: any) {
     status: ticketStatusToNexus(row.status),
     priority: row.priority ?? 'normal',
     channel: row.channel ?? 'form',
-    user_id: row.user_id ?? null,
+    // Spec v4.2 addendum §5: every ticket must carry a user_id, even for a
+    // guest with no account — "a ticket with only an email is the main
+    // cause of the 'details not available' note in the Nexus." A real
+    // account (resolved by the route, by user_id or by email match) always
+    // wins; only when neither exists do we fall back to the guest id.
+    user_id: row.user_id ?? (row.email ? guestId(row.email) : null),
     user_email: row.email,
     assignee: row.assignee ?? null,
     created_at: row.created_at,
@@ -71,7 +111,24 @@ function describePlan(completedPurchases: any[], courseMap: Record<string, strin
   return completedPurchases.map((p) => courseMap[p.course_id]).filter(Boolean).join(', ') || 'purchased'
 }
 
-export function toNexusUser(authUser: any, purchases: any[], courseMap: Record<string, string>) {
+/**
+ * User (spec v4 §4; v4.2 addendum §2 adds account_type, §3 adds
+ * previous_ids). This is only ever called for a REAL Supabase Auth
+ * account, so account_type is always 'registered' here — a guest with no
+ * account goes through toNexusGuestUser instead.
+ *
+ * `previousIds`, when given, lists guest pseudo-ids this same email used
+ * to be known by before this account existed (per the addendum's example:
+ * "If the id changes, return the new user with previous_ids listing the
+ * old ones"). Omitted entirely when there's nothing to report, since the
+ * field is optional.
+ */
+export function toNexusUser(
+  authUser: any,
+  purchases: any[],
+  courseMap: Record<string, string>,
+  options: { previousIds?: string[] } = {}
+) {
   return {
     id: authUser.id,
     name: authUser.user_metadata?.full_name ?? authUser.email?.split('@')[0] ?? 'Unknown',
@@ -83,6 +140,43 @@ export function toNexusUser(authUser: any, purchases: any[], courseMap: Record<s
     admin_url: `${process.env.NEXT_PUBLIC_SITE_URL}/admin/users?q=${encodeURIComponent(authUser.email ?? '')}`,
     // spec v4 §4 (new): true only once Supabase confirms the address.
     email_verified: !!authUser.email_confirmed_at,
+    // spec v4.2 addendum §2: always 'registered' here (see docstring above).
+    account_type: 'registered',
+    ...(options.previousIds && options.previousIds.length > 0
+      ? { previous_ids: options.previousIds }
+      : {}),
+  }
+}
+
+/**
+ * Guest user (spec v4.2 addendum §1/§2) — for a person with no Supabase
+ * Auth account at all, built entirely from their support-ticket history
+ * (name/email they gave on the contact form), since that's the only data
+ * that exists for them. Always account_type: 'guest', plan: 'free' and
+ * email_verified: false — a contact-form email is never verified, and a
+ * true guest (by this app's own model) has never completed a purchase,
+ * since a successful Stripe Checkout immediately creates a real account
+ * (see app/api/stripe/webhook/route.ts's resolveOrCreateUser) — so there
+ * is no such thing as a guest with billing history here.
+ */
+export function toNexusGuestUser(email: string, tickets: any[]) {
+  const sorted = [...tickets].sort(
+    (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
+  )
+  const first = sorted[0]
+  const last = sorted[sorted.length - 1]
+
+  return {
+    id: guestId(email),
+    name: last?.name ?? first?.name ?? email.split('@')[0],
+    email,
+    plan: 'free',
+    account_status: 'active',
+    created_at: first?.created_at ?? new Date().toISOString(),
+    last_active_at: last?.created_at ?? null,
+    admin_url: `${process.env.NEXT_PUBLIC_SITE_URL}/admin/support?q=${encodeURIComponent(email)}`,
+    email_verified: false,
+    account_type: 'guest',
   }
 }
 
@@ -106,7 +200,9 @@ const ITEM_STATUS_FROM_PURCHASE: Record<string, string> = {
  *
  * `purchases` here is the user's FULL purchase history (any status), newest
  * first — the addendum's `items` list needs refunded/pending ones too, not
- * just completed ones, so the caller must not pre-filter by status.
+ * just completed ones, so the caller must not pre-filter by status. Pass
+ * an empty array for a guest (v4.2 addendum §4) — they have none by
+ * definition, and this still returns a valid, consistently-shaped summary.
  */
 export function toNexusBillingSummary(
   userId: string,
@@ -194,9 +290,10 @@ export function toNexusBillingEvent(purchase: any, courseMap: Record<string, str
 /**
  * Activity event (spec v4 §4, new). Unlike the mappers above, there's no
  * single source table for "activity" — a route composes events from
- * several sources (signup, sign-in, purchases, quiz/progress). This
- * function just normalizes whatever the caller built so every event has
- * the exact required shape and no required field is ever missing.
+ * several sources (signup, sign-in, purchases, quiz/progress, or just
+ * ticket history for a guest). This function just normalizes whatever the
+ * caller built so every event has the exact required shape and no
+ * required field is ever missing.
  */
 export function toNexusActivityEvent(event: {
   id: string
