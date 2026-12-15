@@ -6,6 +6,10 @@
 // Uses the 'support' scope (same as the rest of the Support API) —
 // sections aren't billing or activity data, just the course/progress info
 // support already sees in the admin panel.
+//
+// NOTE: `purchases` has no created_at column — its timestamp column is
+// `purchased_at` (see database/schema.sql). The "Started" column below was
+// previously reading the wrong field and would always show "—".
 import { NextResponse } from 'next/server'
 import { withNexusAuth, nexusError } from '@/lib/nexus-auth'
 import { adminFetchUserById, adminFetchAll } from '@/lib/supabase/admin'
@@ -75,16 +79,26 @@ export const GET = withNexusAuth<RouteContext>(async (_request, _auth, context) 
   if (userErr) return nexusError(500, 'server_error', userErr.message)
   if (!user) return nexusError(404, 'not_found', 'User not found')
 
-  const [{ data: purchases }, { data: progressRows }, { data: quizResults }, { data: courses }] =
-    await Promise.all([
-      adminFetchAll('purchases', `user_id=eq.${id}&status=eq.completed&select=*`),
-      adminFetchAll('progress', `user_id=eq.${id}&select=*`),
-      adminFetchAll('quiz_results', `user_id=eq.${id}&select=*&order=completed_at.desc`),
-      adminFetchAll('courses', 'select=id,title'),
-    ])
+  const [purchasesResult, progressResult, quizResult, coursesResult] = await Promise.all([
+    adminFetchAll('purchases', `user_id=eq.${id}&status=eq.completed&select=*`),
+    adminFetchAll('progress', `user_id=eq.${id}&select=*`),
+    adminFetchAll('quiz_results', `user_id=eq.${id}&select=*&order=completed_at.desc`),
+    adminFetchAll('courses', 'select=id,title'),
+  ])
+
+  // Surface a real failure instead of silently showing empty sections.
+  for (const [label, result] of [
+    ['purchases', purchasesResult],
+    ['progress', progressResult],
+    ['quiz_results', quizResult],
+  ] as const) {
+    if (result.error) {
+      return nexusError(500, 'server_error', `Failed to load ${label}: ${result.error.message}`)
+    }
+  }
 
   const courseMap: Record<string, string> = {}
-  ;(courses ?? []).forEach((c: any) => (courseMap[c.id] = c.title))
+  ;(coursesResult.data ?? []).forEach((c: any) => (courseMap[c.id] = c.title))
 
   const enrollments = {
     id: 'enrollments',
@@ -96,10 +110,10 @@ export const GET = withNexusAuth<RouteContext>(async (_request, _auth, context) 
         { key: 'access', label: 'Access' },
         { key: 'started', label: 'Started' },
       ],
-      rows: (purchases ?? []).map((p: any) => ({
+      rows: (purchasesResult.data ?? []).map((p: any) => ({
         course: courseMap[p.course_id] ?? 'Unknown course',
         access: 'Full access',
-        started: formatDate(p.created_at),
+        started: formatDate(p.purchased_at),
       })),
     },
   }
@@ -114,7 +128,7 @@ export const GET = withNexusAuth<RouteContext>(async (_request, _auth, context) 
         { key: 'percent_complete', label: '% Complete' },
         { key: 'last_activity', label: 'Last Activity' },
       ],
-      rows: (progressRows ?? []).map((p: any) => ({
+      rows: (progressResult.data ?? []).map((p: any) => ({
         course: courseMap[p.course_id] ?? 'Unknown course',
         percent_complete: `${p.completion_percentage ?? 0}%`,
         last_activity: formatDate(p.updated_at ?? p.created_at),
@@ -133,7 +147,7 @@ export const GET = withNexusAuth<RouteContext>(async (_request, _auth, context) 
         { key: 'date', label: 'Date' },
         { key: 'result', label: 'Result' },
       ],
-      rows: (quizResults ?? []).map((q: any) => ({
+      rows: (quizResult.data ?? []).map((q: any) => ({
         course: courseMap[q.course_id] ?? 'Unknown course',
         score: q.percentage != null ? `${q.percentage}%` : '—',
         date: formatDate(q.completed_at),

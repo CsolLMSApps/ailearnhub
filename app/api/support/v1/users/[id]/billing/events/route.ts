@@ -6,6 +6,12 @@
 // Filters: since, until, type. Capped at the last 12 months per spec v4 §7
 // "History period" (build the filters so the window can change without a
 // code change, but never return more than 12 months of history).
+//
+// NOTE: `purchases` has no created_at column — its timestamp column is
+// `purchased_at` (see database/schema.sql). Filtering/ordering on
+// created_at previously caused a hard "column does not exist" error that
+// was silently swallowed, making every real purchase event look like none
+// existed.
 import { NextResponse } from 'next/server'
 import { withNexusAuth, nexusError } from '@/lib/nexus-auth'
 import { adminFetchUserById, adminFetchAll } from '@/lib/supabase/admin'
@@ -42,10 +48,10 @@ export const GET = withNexusAuth<RouteContext>(
     const filters = [
       `user_id=eq.${id}`,
       'select=*',
-      `created_at=gte.${effectiveSince.toISOString()}`,
-      'order=created_at.desc',
+      `purchased_at=gte.${effectiveSince.toISOString()}`,
+      'order=purchased_at.desc',
     ]
-    if (until) filters.push(`created_at=lte.${until.toISOString()}`)
+    if (until) filters.push(`purchased_at=lte.${until.toISOString()}`)
 
     const purchasesResult = await adminFetchAll('purchases', filters.join('&'))
     if (purchasesResult.error) {

@@ -190,6 +190,15 @@ const ITEM_STATUS_FROM_PURCHASE: Record<string, string> = {
  * Billing summary (spec v4 §4, new; spec v4.1 addendum §3 adds items,
  * last_payment_at, total_paid).
  *
+ * NOTE: the `purchases` table's timestamp column is `purchased_at`, NOT
+ * `created_at` (see database/schema.sql) — every admin page in this app
+ * already queries it that way. An earlier version of this file and the
+ * routes that call it incorrectly assumed `created_at`, which caused
+ * `ORDER BY created_at` to fail with a hard Postgres error ("column
+ * purchases.created_at does not exist") that was then silently swallowed
+ * by callers not checking `error`, making real purchases look like none
+ * existed. Fixed throughout — always read `purchased_at` off a purchase row.
+ *
  * AI Learn Hub sells one-time course purchases via Stripe Checkout — there
  * is no subscription table, so several fields are honestly constant rather
  * than computed: billing_period is always 'one_time' (nothing recurs),
@@ -234,10 +243,10 @@ export function toNexusBillingSummary(
       price: ((p.amount_paid ?? 0) / 100).toFixed(2),
       currency: (p.currency ?? 'usd').toUpperCase(),
       period: 'one_time',
-      purchased_at: p.created_at,
+      purchased_at: p.purchased_at,
       expires_at: null, // course access never expires once purchased
     })),
-    last_payment_at: completed[0]?.created_at ?? null,
+    last_payment_at: completed[0]?.purchased_at ?? null,
     total_paid: (totalPaidCents / 100).toFixed(2),
   }
 }
@@ -268,7 +277,7 @@ export function toNexusBillingEvent(purchase: any, courseMap: Record<string, str
   return {
     id: purchase.id,
     type: mapped.type,
-    occurred_at: purchase.created_at,
+    occurred_at: purchase.purchased_at,
     amount: ((purchase.amount_paid ?? 0) / 100).toFixed(2), // Stripe amounts are stored in cents
     currency: (purchase.currency ?? 'usd').toUpperCase(),
     status: mapped.status,

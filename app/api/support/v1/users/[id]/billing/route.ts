@@ -14,6 +14,11 @@
 // toNexusBillingSummary filters internally wherever only completed
 // purchases should count (plan, plan_status, last_payment_at, total_paid,
 // payment_method_type).
+//
+// NOTE: `purchases` is ordered by `purchased_at`, NOT `created_at` — the
+// table has no created_at column at all (see database/schema.sql). That
+// mismatch previously caused a hard "column does not exist" error that was
+// silently swallowed, making every real purchase look like none existed.
 import { NextResponse } from 'next/server'
 import { withNexusAuth, nexusError } from '@/lib/nexus-auth'
 import { adminFetchUserById, adminFetchAll } from '@/lib/supabase/admin'
@@ -35,12 +40,12 @@ export const GET = withNexusAuth<RouteContext>(
     if (!user) return nexusError(404, 'not_found', 'User not found')
 
     const [purchasesResult, coursesResult] = await Promise.all([
-      adminFetchAll('purchases', `user_id=eq.${id}&select=*&order=created_at.desc`),
+      adminFetchAll('purchases', `user_id=eq.${id}&select=*&order=purchased_at.desc`),
       adminFetchAll('courses', 'select=id,title'),
     ])
 
     // Surface a real failure instead of silently treating it as "no
-    // purchases" — the previous version destructured only `data` here and
+    // purchases" — a previous version destructured only `data` here and
     // threw away `error`, which is exactly how a genuine query failure
     // could masquerade as an empty billing summary.
     if (purchasesResult.error) {
