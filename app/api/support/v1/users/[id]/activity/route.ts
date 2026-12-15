@@ -15,6 +15,12 @@
 //               ONLY source available for a guest, since everything else
 //               requires a real account
 // Filters: since, until, type. Capped at 12 months per spec v4 §7.
+//
+// NOTE: `purchases` has no created_at column — its timestamp column is
+// `purchased_at` (see database/schema.sql). Payment events were silently
+// reading the wrong field, which surfaced as the payment events vanishing
+// from the timeline entirely (an invalid occurred_at date gets filtered
+// out by the 12-month window check).
 import { NextResponse } from 'next/server'
 import { withNexusAuth, nexusError } from '@/lib/nexus-auth'
 import { adminFetchUserById, adminFetchAll } from '@/lib/supabase/admin'
@@ -89,11 +95,11 @@ export const GET = withNexusAuth<RouteContext>(
     const userEmail = (user.email ?? '').toLowerCase()
 
     const [
-      { data: purchases },
-      { data: courses },
-      { data: quizResults },
-      { data: ticketsByUserId },
-      { data: ticketsByEmail },
+      purchasesResult,
+      coursesResult,
+      quizResult,
+      ticketsByUserIdResult,
+      ticketsByEmailResult,
     ] = await Promise.all([
       adminFetchAll('purchases', `user_id=eq.${id}&status=eq.completed&select=*`),
       adminFetchAll('courses', 'select=id,title'),
@@ -102,8 +108,19 @@ export const GET = withNexusAuth<RouteContext>(
       adminFetchAll('support_tickets', `email=eq.${encodeURIComponent(userEmail)}&select=id,subject,created_at`),
     ])
 
+    // Surface a real failure instead of silently showing an incomplete timeline.
+    for (const [label, result] of [
+      ['purchases', purchasesResult],
+      ['quiz_results', quizResult],
+      ['support_tickets', ticketsByUserIdResult],
+    ] as const) {
+      if (result.error) {
+        return nexusError(500, 'server_error', `Failed to load ${label}: ${result.error.message}`)
+      }
+    }
+
     const courseMap: Record<string, string> = {}
-    ;(courses ?? []).forEach((c: any) => (courseMap[c.id] = c.title))
+    ;(coursesResult.data ?? []).forEach((c: any) => (courseMap[c.id] = c.title))
 
     const events: ReturnType<typeof toNexusActivityEvent>[] = []
 
@@ -125,18 +142,18 @@ export const GET = withNexusAuth<RouteContext>(
       }))
     }
 
-    for (const p of purchases ?? []) {
+    for (const p of purchasesResult.data ?? []) {
       events.push(toNexusActivityEvent({
         id: `payment-${p.id}`,
         type: 'payment',
-        occurred_at: p.created_at,
+        occurred_at: p.purchased_at,
         summary: `Purchased ${courseMap[p.course_id] ?? 'a course'}`,
         area: 'billing',
         outcome: 'success',
       }))
     }
 
-    for (const q of quizResults ?? []) {
+    for (const q of quizResult.data ?? []) {
       events.push(toNexusActivityEvent({
         id: `quiz-${q.id}`,
         type: 'action',
@@ -150,7 +167,7 @@ export const GET = withNexusAuth<RouteContext>(
     }
 
     const seenTicketIds = new Set<string>()
-    for (const t of [...(ticketsByUserId ?? []), ...(ticketsByEmail ?? [])]) {
+    for (const t of [...(ticketsByUserIdResult.data ?? []), ...(ticketsByEmailResult.data ?? [])]) {
       if (seenTicketIds.has(t.id)) continue
       seenTicketIds.add(t.id)
       events.push(toNexusActivityEvent({
