@@ -34,15 +34,25 @@ export const GET = withNexusAuth<RouteContext>(
     if (error) return nexusError(500, 'server_error', error.message)
     if (!user) return nexusError(404, 'not_found', 'User not found')
 
-    const [{ data: purchases }, { data: courses }] = await Promise.all([
+    const [purchasesResult, coursesResult] = await Promise.all([
       adminFetchAll('purchases', `user_id=eq.${id}&select=*&order=created_at.desc`),
       adminFetchAll('courses', 'select=id,title'),
     ])
 
-    const courseMap: Record<string, string> = {}
-    ;(courses ?? []).forEach((c: any) => (courseMap[c.id] = c.title))
+    // Surface a real failure instead of silently treating it as "no
+    // purchases" — the previous version destructured only `data` here and
+    // threw away `error`, which is exactly how a genuine query failure
+    // could masquerade as an empty billing summary.
+    if (purchasesResult.error) {
+      return nexusError(500, 'server_error', `Failed to load purchases: ${purchasesResult.error.message}`)
+    }
 
-    return NextResponse.json({ billing: toNexusBillingSummary(id, purchases ?? [], courseMap) })
+    const courseMap: Record<string, string> = {}
+    ;(coursesResult.data ?? []).forEach((c: any) => (courseMap[c.id] = c.title))
+
+    return NextResponse.json({
+      billing: toNexusBillingSummary(id, purchasesResult.data ?? [], courseMap),
+    })
   },
   { scope: 'billing:read' }
 )

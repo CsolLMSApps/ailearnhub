@@ -2,11 +2,29 @@
 // Uses raw fetch with service role key to bypass RLS.
 // Avoids createClient to prevent version compatibility issues.
 // ONLY call after auth + purchase are already verified.
+//
+// Every error path below now includes the response BODY, not just the
+// HTTP status code — a bare "HTTP 400" tells you nothing about what
+// actually went wrong (a bad column, a malformed filter, a constraint).
+// Several routes were silently swallowing these errors anyway (only
+// destructuring `data`, discarding `error`), which is exactly how a real
+// database problem can masquerade as "no data found." Fixing it here, at
+// the source, means every caller gets a real error message to act on.
 
 const getConfig = () => ({
   url: process.env.NEXT_PUBLIC_SUPABASE_URL ?? '',
   key: (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY) ?? '',
 })
+
+async function errorFromResponse(res: Response): Promise<Error> {
+  let body = ''
+  try {
+    body = await res.text()
+  } catch {
+    // ignore — body wasn't readable, we'll just report the status
+  }
+  return new Error(body ? `HTTP ${res.status}: ${body}` : `HTTP ${res.status}`)
+}
 
 /** GET a single row (mimics .select().single()) */
 export async function adminFetch(
@@ -25,7 +43,7 @@ export async function adminFetch(
       },
       cache: 'no-store',
     })
-    if (!res.ok) return { data: null, error: new Error(`HTTP ${res.status}`) }
+    if (!res.ok) return { data: null, error: await errorFromResponse(res) }
     const rows = await res.json()
     const data = Array.isArray(rows) ? (rows[0] ?? null) : rows
     return { data, error: null }
@@ -49,7 +67,7 @@ export async function adminFetchUserById(userId: string): Promise<{ data: any; e
       cache: 'no-store',
     })
     if (res.status === 404) return { data: null, error: null }
-    if (!res.ok) return { data: null, error: new Error(`HTTP ${res.status}`) }
+    if (!res.ok) return { data: null, error: await errorFromResponse(res) }
     const json = await res.json()
     return { data: json, error: null }
   } catch (err: any) {
@@ -71,7 +89,7 @@ export async function adminFetchUsers(): Promise<{ data: any[]; error: Error | n
       },
       cache: 'no-store',
     })
-    if (!res.ok) return { data: [], error: new Error(`HTTP ${res.status}`) }
+    if (!res.ok) return { data: [], error: await errorFromResponse(res) }
     const json = await res.json()
     return { data: json.users ?? [], error: null }
   } catch (err: any) {
@@ -96,7 +114,7 @@ export async function adminFetchAll(
       },
       cache: 'no-store',
     })
-    if (!res.ok) return { data: [], error: new Error(`HTTP ${res.status}`) }
+    if (!res.ok) return { data: [], error: await errorFromResponse(res) }
     const rows = await res.json()
     return { data: Array.isArray(rows) ? rows : [], error: null }
   } catch (err: any) {
@@ -113,7 +131,7 @@ export async function adminDeleteUser(userId: string): Promise<{ error: Error | 
       method: 'DELETE',
       headers: { apikey: key, Authorization: `Bearer ${key}` },
     })
-    if (!res.ok) return { error: new Error(`HTTP ${res.status}`) }
+    if (!res.ok) return { error: await errorFromResponse(res) }
     return { error: null }
   } catch (err: any) {
     return { error: err }

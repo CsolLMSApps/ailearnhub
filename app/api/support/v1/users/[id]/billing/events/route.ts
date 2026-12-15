@@ -47,15 +47,16 @@ export const GET = withNexusAuth<RouteContext>(
     ]
     if (until) filters.push(`created_at=lte.${until.toISOString()}`)
 
-    const [{ data: purchases }, { data: courses }] = await Promise.all([
-      adminFetchAll('purchases', filters.join('&')),
-      adminFetchAll('courses', 'select=id,title'),
-    ])
+    const purchasesResult = await adminFetchAll('purchases', filters.join('&'))
+    if (purchasesResult.error) {
+      return nexusError(500, 'server_error', `Failed to load purchases: ${purchasesResult.error.message}`)
+    }
+    const coursesResult = await adminFetchAll('courses', 'select=id,title')
 
     const courseMap: Record<string, string> = {}
-    ;(courses ?? []).forEach((c: any) => (courseMap[c.id] = c.title))
+    ;(coursesResult.data ?? []).forEach((c: any) => (courseMap[c.id] = c.title))
 
-    let events = (purchases ?? []).map((p: any) => toNexusBillingEvent(p, courseMap))
+    let events = (purchasesResult.data ?? []).map((p: any) => toNexusBillingEvent(p, courseMap))
     if (type) events = events.filter((e) => e.type === type)
 
     const { items, next_cursor } = nexusPaginate(events, limit, cursor)
