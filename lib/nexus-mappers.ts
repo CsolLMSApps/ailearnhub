@@ -82,6 +82,15 @@ export function toNexusTicket(row: any) {
     // wins; only when neither exists do we fall back to the guest id.
     user_id: row.user_id ?? (row.email ? guestId(row.email) : null),
     user_email: row.email,
+    // Extra field, not in the spec's required Ticket shape — spec v4 §4
+    // explicitly allows apps to add extra fields beyond the required ones
+    // ("Apps may add extra fields, but must never rename or drop the
+    // fields below"). This is the name the person gave on the contact
+    // form, already stored on every support_tickets row. Without it, the
+    // Nexus only has user_id/user_email to identify "who sent this,"
+    // which is why the ticket header was showing the raw UUID instead of
+    // a name.
+    user_name: row.name ?? null,
     assignee: row.assignee ?? null,
     created_at: row.created_at,
     updated_at: row.updated_at,
